@@ -85,7 +85,7 @@ class UiTests(unittest.TestCase):
     def test_control_buttons_hit_existing_routes(self):
         expected = {
             "relay": {"/api/bind"},
-            "server": {"/api/delay", "/api/delay/clear", "/api/reset"},
+            "server": {"/api/delay", "/api/delay/clear", "/api/delay/drain", "/api/reset"},
             "client": {
                 "/api/client/discover",
                 "/api/client/concurrent",
@@ -93,6 +93,7 @@ class UiTests(unittest.TestCase):
                 "/api/relay/bind",
                 "/api/server/delay",
                 "/api/server/delay/clear",
+                "/api/server/delay/drain",
             },
         }
         for role, urls in expected.items():

@@ -92,7 +92,13 @@ class ServerConfig:
     relay_port: int = 67
     pools: dict[int, Pool] = field(default_factory=default_pools)
     default_delay: float = 0.0
+    # Delayed Offers share one scheduler thread; this caps how many may wait.
+    delay_queue_max: int = 16
     trusted_relays: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.delay_queue_max < 1:
+            raise ValueError("delay_queue_max must be >= 1")
 
     def accepts_relay(self, giaddr: str) -> bool:
         """Option 82 is only trusted when it arrived from a relay (giaddr != 0)."""
@@ -118,6 +124,7 @@ class ServerConfig:
             relay_port=_env_int("SERVER_RELAY_PORT", 67),
             pools=pools,
             default_delay=_env_float("SERVER_DELAY", 0.0),
+            delay_queue_max=_env_int("SERVER_DELAY_QUEUE_MAX", 16),
             trusted_relays=_parse_hosts(os.environ.get("SERVER_TRUSTED_RELAYS", "")),
         )
 

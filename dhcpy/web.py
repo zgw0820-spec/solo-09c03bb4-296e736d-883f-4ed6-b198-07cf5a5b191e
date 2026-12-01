@@ -7,6 +7,7 @@ GET  /api/health             liveness probe
 POST /api/bind               relay: {"port": "A", "vlan": 20}
 POST /api/delay              server: {"seconds": 8, "sticky": false}
 POST /api/delay/clear        server: cancel the pending delay
+POST /api/delay/drain        server: drop the pending (not yet sent) delayed Offers
 POST /api/reset              server: drop all leases
 POST /api/client/discover    client: {"port": "A", "xid": "0xC0FFEE01", "vlan": 10}
 POST /api/client/concurrent  client: {"xid": "0xC0FFEE01"} - both ports at once
@@ -15,6 +16,7 @@ GET  /api/lab                client: aggregated {client, relay, server} state
 POST /api/relay/bind         client -> relay: proxy to the relay's /api/bind
 POST /api/server/delay       client -> server: proxy to /api/delay
 POST /api/server/delay/clear client -> server: proxy to /api/delay/clear
+POST /api/server/delay/drain client -> server: proxy to /api/delay/drain
 POST /api/server/reset       client -> server: proxy to /api/reset
 """
 
@@ -88,8 +90,12 @@ function renderControls() {
       + ' <label><input id="delay-sticky" type="checkbox"> sticky</label>'
       + B + '<button data-act="server-delay" data-url="/api/delay">Arm delay</button>'
       + B + '<button data-act="server-delay-clear" data-url="/api/delay/clear">Clear delay</button>'
-      + B + '<button data-act="server-reset" data-url="/api/reset">Reset leases</button></div>'
-      + '<div class="muted">server-side delay: the Offer is sent on a timer, so the relay can be re-bound meanwhile</div>';
+      + B + '<button data-act="server-reset" data-url="/api/reset">Reset leases</button>'
+      + B + '<button data-act="delay-drain" data-url="/api/delay/drain">Drain pending Offers</button></div>'
+      + '<div class="muted">server-side delay: the Offer is sent from one shared scheduler thread, '
+      + 'so the relay can be re-bound meanwhile. The queue holds at most '
+      + '<b>SERVER_DELAY_QUEUE_MAX</b> Offers; when full, Discovers that need a delay are dropped '
+      + 'before a lease is allocated and before the delay is consumed. A zero delay always replies over UDP.</div>';
   }
   return '<div class="card"><div class="row">'
     + 'port <select id="d-port"><option>A</option><option>B</option></select>'
@@ -97,10 +103,13 @@ function renderControls() {
     + B + '<button data-act="discover" data-url="/api/client/discover">Send Discover on this port</button>'
     + B + '<button data-act="concurrent" data-url="/api/client/concurrent">Send concurrently on A and B (same MAC + xid)</button>'
     + '</div><div class="row muted">The client always sends on the VLAN the relay has bound to that port; '
-    + 'change it with the relay control below, then send again.</div><div class="row">'
+    + 'change it with the relay control below, then send again. Delayed Offers use a shared scheduler; '
+    + 'when the queue is full, Discovers that need a delay are dropped before a lease is allocated.</div><div class="row">'
     + 'delay server reply <input id="delay-s" type="number" min="0" max="60" step="0.5" value="8" style="width:5rem">s'
+    + B + '<label><input id="delay-sticky" type="checkbox"> sticky</label>'
     + B + '<button data-act="server-delay" data-url="/api/server/delay">Arm server delay</button>'
     + B + '<button data-act="server-delay-clear" data-url="/api/server/delay/clear">Clear delay</button>'
+    + B + '<button data-act="delay-drain" data-url="/api/server/delay/drain">Drain pending Offers</button>'
     + '</div><div class="row">'
     + 're-bind relay port <select id="bind-port"><option>A</option><option>B</option></select>'
     + ' to VLAN <select id="bind-vlan"><option>10</option><option>20</option></select>'
@@ -170,7 +179,14 @@ function serverSection(s) {
     ['time', x => fmtTs(x.ts)], ['xid', x => x.xid], ['VLAN', x => x.vlan], ['binding', x => x.binding],
     ['yiaddr', x => x.yiaddr], ['to relay', x => x.relay], ['delay s', x => x.delay]
   ]);
-  h += '<h2>Delay</h2><div class="muted">' + JSON.stringify(s.delay) + '</div>';
+  const dq = s.delay_queue || {pending: 0, max: 0, dropped_full: 0, entries: []};
+  h += '<h2>Delay</h2><div class="muted">' + JSON.stringify(s.delay)
+    + ' · pending <b>' + dq.pending + '/' + dq.max + '</b>'
+    + ' · dropped (queue full) <b>' + dq.dropped_full + '</b></div>';
+  h += '<h2>Delayed Offers waiting (shared scheduler, due-time order)</h2>' + table(dq.entries, [
+    ['xid', x => x.xid], ['VLAN', x => x.vlan], ['yiaddr', x => x.yiaddr], ['delay s', x => x.delay],
+    ['remaining s', x => x.remaining]
+  ]);
   return h;
 }
 function statsLine(s) {
@@ -322,6 +338,13 @@ def create_app(
             core.delay.clear()
             return {"ok": True, "delay": core.delay.state()}
 
+        @app.post("/api/delay/drain")
+        @guarded
+        def delay_drain():
+            dropped = core.delay_queue.pending()
+            core.delay_queue.drain()
+            return {"ok": True, "dropped": dropped, "delay_queue": core.delay_queue.stats()}
+
         @app.post("/api/reset")
         @guarded
         def reset():
@@ -397,6 +420,11 @@ def create_app(
         @guarded
         def server_delay_clear():
             return post_json(server_url, "/api/delay/clear", {})
+
+        @app.post("/api/server/delay/drain")
+        @guarded
+        def server_delay_drain():
+            return post_json(server_url, "/api/delay/drain", {})
 
         @app.post("/api/server/reset")
         @guarded

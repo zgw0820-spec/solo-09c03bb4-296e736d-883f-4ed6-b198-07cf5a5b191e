@@ -13,6 +13,8 @@ needed):
 
 from __future__ import annotations
 
+import os
+
 from .client import ClientCore
 from .config import (
     AccessPortConfig,
@@ -45,7 +47,14 @@ def server_config(admin_port: int = 18081) -> ServerConfig:
         admin=Endpoint("127.0.0.1", admin_port),
         relay_port=RELAY_GIADDR_PORT,
         pools=default_pools(),
+        delay_queue_max=_env_delay_queue_max(),
     )
+
+
+def _env_delay_queue_max() -> int:
+    """Honour SERVER_DELAY_QUEUE_MAX in the loopback lab too (default 16)."""
+    raw = os.environ.get("SERVER_DELAY_QUEUE_MAX", "")
+    return int(raw) if raw else 16
 
 
 def relay_config(admin_port: int = 18082) -> RelayConfig:

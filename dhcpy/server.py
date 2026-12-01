@@ -11,6 +11,7 @@ access VLANs at once can hold one lease in each pool independently.
 
 from __future__ import annotations
 
+import heapq
 import ipaddress
 import socket
 import threading
@@ -41,6 +42,20 @@ class ServerLogEntry:
 
     def as_dict(self) -> dict:
         return {"ts": self.ts, "kind": self.kind, "detail": self.detail}
+
+
+@dataclass
+class PendingOffer:
+    """An Offer whose due time has been fixed; unbuilt until it is sent."""
+
+    due: float
+    """Absolute monotonic deadline captured when the Discover was queued."""
+    parsed: object
+    ip: str
+    relay_info: bytes
+    vlan: int
+    pool_name: str
+    delay: float
 
 
 class LeaseManager:
@@ -150,12 +165,182 @@ class DelayController:
                 return value
             return self._sticky
 
+    def peek(self) -> float:
+        """Return the delay the next Offer would get, without consuming it."""
+        with self._lock:
+            if self._one_shot is not None:
+                return self._one_shot
+            return self._sticky
+
     def state(self) -> dict:
         with self._lock:
             return {"one_shot": self._one_shot, "sticky": self._sticky}
 
 
+class DelayQueue:
+    """Holds delayed Offers and sends them from one shared scheduler thread.
+
+    Design notes
+    -------------
+    * At most ``maxsize`` Offers may be waiting; a Discover that would need a
+      delay while the queue is full is refused *before* it is allocated a
+      lease and *before* a delay is consumed (see ``DhcpServer.handle_datagram``).
+    * Each entry's deadline is captured at enqueue time.  Changing the delay
+      afterwards does not move already-queued Offers.
+    * Entries are ordered by deadline (a heap), so a later short delay jumps
+      ahead of an older, longer one.
+    * One dedicated scheduler thread sends every due Offer; no thread is
+      created per waiting packet.
+    """
+
+    def __init__(self, maxsize: int = 16):
+        self._maxsize = max(1, int(maxsize))
+        self._heap: list[tuple[float, int, PendingOffer]] = []
+        self._seq = 0
+        self._reserved = 0
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._send_fn = None
+
+    # --- wiring ------------------------------------------------------------
+    def bind(self, send) -> None:
+        """``send(entry)`` is called from the scheduler when an Offer is due."""
+        self._send_fn = send
+
+    def start(self) -> None:
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="dhcp-delay-scheduler", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        with self._lock:
+            self._heap.clear()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        self._thread = None
+
+    # --- queue -------------------------------------------------------------
+    def reserve(self) -> bool:
+        """Claim a slot atomically; ``enqueue``/``release_reserve`` finish it."""
+        with self._lock:
+            if len(self._heap) + self._reserved >= self._maxsize:
+                return False
+            self._reserved += 1
+            return True
+
+    def release_reserve(self) -> None:
+        with self._lock:
+            self._reserved = max(0, self._reserved - 1)
+
+    def enqueue(self, entry: PendingOffer) -> None:
+        """Enqueue a reserved entry and wake the scheduler."""
+        with self._lock:
+            self._seq += 1
+            heapq.heappush(self._heap, (entry.due, self._seq, entry))
+        self._wake.set()
+
+    def try_enqueue(self, entry: PendingOffer) -> bool:
+        """Reserve a slot and enqueue in one step, or return False when full."""
+        if not self.reserve():
+            return False
+        self.enqueue(entry)
+        self.release_reserve()
+        return True
+
+    def drain(self, entry: PendingOffer | None = None) -> None:
+        """Remove a pending entry (or all of them, when ``entry`` is None)."""
+        with self._lock:
+            if entry is None:
+                self._heap.clear()
+            else:
+                self._heap = [item for item in self._heap if item[2] is not entry]
+                heapq.heapify(self._heap)
+
+    def pending(self) -> int:
+        with self._lock:
+            return len(self._heap)
+
+    def pending_entries(self) -> list[dict]:
+        now = time.monotonic()
+        with self._lock:
+            entries = sorted((e[0], e[1], e[2]) for e in self._heap)
+        return [
+            {
+                "xid": f"0x{entry.parsed.xid:08x}",
+                "vlan": entry.vlan,
+                "yiaddr": entry.ip,
+                "delay": entry.delay,
+                "remaining": round(max(0.0, due - now), 3),
+            }
+            for due, _seq, entry in entries
+        ]
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {
+                "pending": len(self._heap),
+                "max": self._maxsize,
+            }
+
+    # --- scheduler ---------------------------------------------------------
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            with self._lock:
+                due = self._heap[0][0] if self._heap else None
+            if due is None:
+                self._wake.wait(0.25)
+                self._wake.clear()
+                continue
+            now = time.monotonic()
+            if due > now:
+                self._wake.wait(min(due - now, 0.25))
+                self._wake.clear()
+                if self._stop.is_set():
+                    break
+                continue
+            with self._lock:
+                if not self._heap:
+                    continue
+                due, _seq, entry = self._heap[0]
+                if due > time.monotonic():
+                    continue
+                heapq.heappop(self._heap)
+            if self._send_fn is not None:
+                try:
+                    self._send_fn(entry)
+                except Exception:
+                    # A failure while sending one Offer must not kill the
+                    # scheduler thread for every other waiting Offer.
+                    pass
+
+
 class DhcpServer:
+    """Option-82-aware DHCP server with a bounded, shared delayed-reply queue.
+
+    Bounded queue
+    -------------
+    At most ``delay_queue_max`` Offers may be waiting.  A Discover that would
+    need a delay while the queue is full is dropped *before* a lease is
+    allocated and *before* a delay is consumed, and counted in
+    ``stats["delay_queue_full"]``.  A zero delay skips the queue entirely (it
+    is sent straight from the receive loop over UDP), so it still works when
+    the queue is full.
+
+    Ordering
+    --------
+    Each Offer gets its absolute due time when it is enqueued.  The pending
+    table is a min-heap ordered by that deadline, so a re-armed delay does not
+    move an already queued Offer, and a newly queued short delay is sent before
+    an older long one.  One ``dhcp-delay-scheduler`` thread sends every due
+    Offer; no thread is created per waiting packet.
+    """
+
     def __init__(self, config: ServerConfig):
         self.config = config
         self.leases = LeaseManager(config.pools)
@@ -165,7 +350,8 @@ class DhcpServer:
         self._sock: socket.socket | None = None
         self._running = False
         self._thread: threading.Thread | None = None
-        self._timers: set[threading.Timer] = set()
+        self.delay_queue = DelayQueue(config.delay_queue_max)
+        self.delay_queue.bind(self._send_queued_offer)
         self.stats = {
             "received": 0,
             "offered": 0,
@@ -174,6 +360,7 @@ class DhcpServer:
             "unknown_vlan": 0,
             "exhausted": 0,
             "bad_packet": 0,
+            "delay_queue_full": 0,
         }
         self._offers: deque[dict] = deque(maxlen=200)
 
@@ -185,14 +372,14 @@ class DhcpServer:
         sock.settimeout(0.2)
         self._sock = sock
         self._running = True
+        self.delay_queue.start()
         self._thread = threading.Thread(target=self._loop, name="dhcp-server", daemon=True)
         self._thread.start()
         self._record("start", f"listening on {self.config.bind}")
 
     def stop(self) -> None:
         self._running = False
-        for timer in list(self._timers):
-            timer.cancel()
+        self.delay_queue.stop()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -264,6 +451,50 @@ class DhcpServer:
             self._record("drop", f"xid=0x{parsed.xid:08x}: no pool for VLAN {vlan!r}")
             return None
 
+        delay = self.delay.peek()
+        if delay <= 0:
+            # Zero delay always goes out immediately over UDP, even when the
+            # delay queue is full.
+            return self._deliver_now(parsed, vlan, info, relay_info)
+
+        due = time.monotonic() + delay
+        if not self.delay_queue.reserve():
+            # Queue full: refuse before allocating a lease or consuming the
+            # delay, so the one-shot stays armed for the next Discover.
+            self._drop_queue_full(parsed, vlan, info, delay)
+            return None
+
+        allocated = self.leases.allocate(vlan, parsed.client_mac, parsed.xid, info["binding"])
+        if allocated is None:
+            self.delay_queue.release_reserve()
+            with self._lock:
+                self.stats["exhausted"] += 1
+            self._record("drop", f"xid=0x{parsed.xid:08x}: VLAN {vlan} pool exhausted")
+            return None
+        ip, pool_name = allocated
+        self.delay.consume()
+
+        self._record(
+            "discover",
+            f"xid=0x{parsed.xid:08x} mac={parsed.client_mac} giaddr={parsed.giaddr} "
+            f"port={info['port']} vlan={vlan} binding={info['binding']} -> pool {pool_name}, "
+            f"yiaddr={ip}, reply delayed {delay:.2f}s",
+        )
+        self.delay_queue.enqueue(
+            PendingOffer(
+                due=due,
+                parsed=parsed,
+                ip=ip,
+                relay_info=relay_info,
+                vlan=vlan,
+                pool_name=pool_name,
+                delay=delay,
+            )
+        )
+        self.delay_queue.release_reserve()
+        return None
+
+    def _deliver_now(self, parsed, vlan: int, info: dict, relay_info: bytes) -> bytes | None:
         allocated = self.leases.allocate(vlan, parsed.client_mac, parsed.xid, info["binding"])
         if allocated is None:
             with self._lock:
@@ -271,32 +502,33 @@ class DhcpServer:
             self._record("drop", f"xid=0x{parsed.xid:08x}: VLAN {vlan} pool exhausted")
             return None
         ip, pool_name = allocated
-
-        delay = self.delay.consume()
         self._record(
             "discover",
             f"xid=0x{parsed.xid:08x} mac={parsed.client_mac} giaddr={parsed.giaddr} "
             f"port={info['port']} vlan={vlan} binding={info['binding']} -> pool {pool_name}, "
-            f"yiaddr={ip}" + (f", reply delayed {delay:.2f}s" if delay else ""),
+            f"yiaddr={ip}",
         )
-        if delay:
-            # Do not block the receive loop: the Offer is sent on a timer, which is
-            # what gives the operator time to re-bind the relay port meanwhile.
-            timer = threading.Timer(
-                delay, self._send_offer, args=(parsed, ip, relay_info, vlan, pool_name, delay)
-            )
-            timer.daemon = True
-            with self._lock:
-                self._timers.add(timer)
-            timer.start()
-            return None
-
         return self._send_offer(parsed, ip, relay_info, vlan, pool_name, 0.0)
 
+    def _drop_queue_full(self, parsed, vlan: int, info: dict, delay: float) -> None:
+        with self._lock:
+            self.stats["delay_queue_full"] += 1
+        self._record(
+            "drop",
+            f"xid=0x{parsed.xid:08x} mac={parsed.client_mac} vlan={vlan} "
+            f"binding={info['binding']}: delay queue full ({self.delay_queue.pending()} pending) "
+            f"- Discover dropped, no address allocated, {delay:.2f}s delay not consumed",
+        )
+
+    def _send_queued_offer(self, entry: PendingOffer) -> None:
+        try:
+            self._send_offer(
+                entry.parsed, entry.ip, entry.relay_info, entry.vlan, entry.pool_name, entry.delay
+            )
+        except Exception as exc:  # pragma: no cover - scheduler must not die
+            self._record("error", f"delayed Offer send failed: {exc}")
+
     def _send_offer(self, parsed, ip: str, relay_info: bytes, vlan: int, pool_name: str, delay: float) -> bytes | None:
-        for timer in list(self._timers):
-            if not timer.is_alive():
-                self._timers.discard(timer)
         pool = self.config.pools[vlan]
         offer = packets.build_offer(
             parsed, server_ip=self.config.server_id, yiaddr=ip, pool=pool, relay_info=relay_info
@@ -344,6 +576,9 @@ class DhcpServer:
             log = [e.as_dict() for e in self.log]
             stats = dict(self.stats)
             offers = [dict(o) for o in reversed(self._offers)]
+        queue_state = self.delay_queue.stats()
+        queue_state["entries"] = self.delay_queue.pending_entries()
+        queue_state["dropped_full"] = stats["delay_queue_full"]
         return {
             "role": "server",
             "server_id": self.config.server_id,
@@ -363,6 +598,7 @@ class DhcpServer:
                 for p in self.config.pools.values()
             ],
             "delay": self.delay.state(),
+            "delay_queue": queue_state,
             "leases": self.leases.snapshot(),
             "offers": offers,
             "stats": stats,

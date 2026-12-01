@@ -26,9 +26,28 @@ container engine.
 | Server **echoes that Option 82** in the Offer | `dhcpy/packets.py::build_offer` |
 | Relay forwards the Offer **only to the originating access port**, **after removing Option 82** | `dhcpy/relay.py::handle_offer_datagram`, `packets.strip_option82_and_forward` |
 | Web page can **delay the server's reply**, re-bind a VLAN while waiting and re-send immediately | server UI (`:8081`) `POST /api/delay` (one-shot or sticky), client UI proxies `/api/server/delay`, relay UI `POST /api/bind` |
+| Delayed Offers use **one shared scheduler thread** (no thread per waiting reply); the number of pending Offers is capped and configurable | `dhcpy/server.py::DelayQueue`, `SERVER_DELAY_QUEUE_MAX` |
+| Queued Offers fire at the delay they had **when the Discover was handled**; a later short delay is sent before an older long one | min-heap ordered by absolute due time in `DelayQueue` |
+| When the pending queue is full, **delayed Discovers are dropped and counted** without allocating an address or consuming the one-shot delay; a **zero delay still replies over UDP** while the queue is full | `DhcpServer.handle_datagram`, stats `delay_queue_full`, server UI "dropped (queue full)" |
 | Relay **drops the late Offer for the old binding even after switching back to the original VLAN** | binding id (port + generation) inside Option 82 sub-option 1, checked against the *current* binding, not the current VLAN |
 | Each port's **actually received Offers are visible** in the web UI | client UI, "Offers actually received on this port" tables + `/api/lab` |
 | Docker Compose startup | `docker-compose.yml`, `Dockerfile`, `docker/entrypoint.sh` |
+
+### Delayed-reply queue
+
+`SERVER_DELAY_QUEUE_MAX` (default `16`, set to `8` in `docker-compose.yml`) caps
+how many delayed Offers may be waiting. The server keeps a single
+`dhcp-delay-scheduler` thread; each Offer's due time is fixed at enqueue time,
+and the queue is drained in due-time order, so re-arming a shorter delay does
+not reshuffle Offers that are already waiting.
+
+* **Queue full + positive delay** → the Discover is dropped, counted in
+  `delay_queue_full`, no lease is allocated and the one-shot delay stays armed.
+* **Zero delay** → the Offer is built and sent over UDP immediately from the
+  receive loop, even when the queue is full.
+* The server UI shows `pending / max`, `dropped (queue full)` and the waiting
+  entries (xid, VLAN, yiaddr, delay, remaining). `POST /api/delay/drain` drops
+  everything that is still waiting.
 
 ### Option 82 layout used here
 
@@ -84,7 +103,8 @@ python -m dhcpy client --web-port 18080
 ```
 
 (Standalone mode reads the same `SERVER_*` / `RELAY_*` / `CLIENT_*` environment
-variables as the Compose file; see `dhcpy/config.py`.)
+variables as the Compose file; see `dhcpy/config.py`.) `SERVER_DELAY_QUEUE_MAX`
+sets the delayed-Offer queue cap in both modes.
 
 ## Self-test
 
@@ -108,16 +128,22 @@ The self-test starts server + relay + client on loopback and checks:
 * **C7/C8** the next Discover after a re-bind gets the current VLAN's pool
 * **C9** a Discover without Option 82 (direct, no relay) is ignored
 * **C10** one cloned MAC holds one lease per VLAN
+* **C11** delayed Offers wait on one shared scheduler thread, the queue caps
+  at `SERVER_DELAY_QUEUE_MAX`, extra Discovers are dropped without leases and
+  counted
+* **C12** a zero-delay Discover is answered over UDP even while the queue is
+  still full
 
-Test suite (`tests/`, 45 tests): Option 82 TLV encode/decode incl. malformed
+Test suite (`tests/`, 57 tests): Option 82 TLV encode/decode incl. malformed
 input, Scapy packet round-trips, relay stripping/re-adding Option 82, full
-end-to-end UDP tests, HTTP API tests for all three apps (including the client's
-proxy to the relay/server admin APIs), a static check that every UI button
-points at a routed endpoint, the page `<script>` run under `node` with a DOM
-stub (`node --check` + render assertions), and Compose topology checks that
+end-to-end UDP tests, the delayed-Offer scheduler (thread count, queue cap,
+due-time pinning, zero-delay path), HTTP API tests for all three apps (including
+the client's proxy to the relay/server admin APIs), a static check that every UI
+button points at a routed endpoint, the page `<script>` run under `node` with a
+DOM stub (`node --check` + render assertions), and Compose topology checks that
 parse `docker-compose.yml` and feed its environment blocks through the real
 config classes (shared giaddr, per-VLAN pools, client→access-port wiring,
-trusted relay/server allow-lists).
+trusted relay/server allow-lists, delay-queue cap).
 
 ## Hardening details
 

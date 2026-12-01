@@ -70,6 +70,12 @@ class ComposeTests(unittest.TestCase):
         # Exactly one address is advertised to the server, shared by both ports.
         self.assertEqual(relay.giaddr.host, "172.30.0.3")
 
+    def test_server_delay_queue_is_configurable(self):
+        server_env = self.compose["services"]["server"]["environment"]
+        server = with_env(server_env, ServerConfig.from_env)
+        self.assertEqual(server.delay_queue_max, int(server_env["SERVER_DELAY_QUEUE_MAX"]))
+        self.assertGreaterEqual(server.delay_queue_max, 1)
+
     def test_server_pools_cover_relay_vlans(self):
         server = with_env(self.compose["services"]["server"]["environment"], ServerConfig.from_env)
         relay = with_env(self.compose["services"]["relay"]["environment"], RelayConfig.from_env)

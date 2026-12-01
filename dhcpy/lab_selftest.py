@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 
 from . import packets
@@ -41,6 +42,10 @@ class Checks:
 
 def offers_on(client, port):
     return list(client.get_port(port).offers)
+
+
+def _lease_counts(server) -> dict[int, int]:
+    return {vlan: len(items) for vlan, items in server.state()["leases"].items()}
 
 
 def run(json_out: str | None = None) -> int:
@@ -221,6 +226,58 @@ def run(json_out: str | None = None) -> int:
             + " | VLAN 20: "
             + ", ".join(f"{l['ip']} ({l['mac']})" for l in leases.get(20, [])),
         )
+
+        # --- C11/C12: bounded delay queue, then a zero-delay reply ------------
+        queue_max = server.config.delay_queue_max
+        scheduler_threads = [
+            t.name for t in threading.enumerate() if t.name == "dhcp-delay-scheduler"
+        ]
+        client.get_port("A").offers.clear()
+        server.delay.arm(30.0, sticky=True)
+        leases_before = _lease_counts(server)
+        received_before = server.state()["stats"]["received"]
+        offered_before = server.state()["stats"]["offered"]
+        for index in range(queue_max + 3):
+            client.send_discover("A", 0xD1A10010 + index)
+        wait_for(
+            lambda: server.state()["stats"]["received"] >= received_before + queue_max + 3, 5
+        )
+        entries = {int(e["xid"], 16) for e in server.state()["delay_queue"]["entries"]}
+        queued_xids = {0xD1A10010 + index for index in range(queue_max + 3)} & entries
+        accepted = len(queued_xids)
+        refused = queue_max + 3 - accepted
+        state = server.state()
+        dq = state["delay_queue"]
+        leases_after = _lease_counts(server)
+        checks.add(
+            "C11 delayed Offers share one scheduler thread; queue cap enforced",
+            len(scheduler_threads) == 1
+            and dq["pending"] == queue_max
+            and dq["dropped_full"] == refused == 3
+            and accepted == queue_max
+            and state["stats"]["offered"] == offered_before
+            and leases_after == leases_before,
+            f"pending {dq['pending']}/{dq['max']}, accepted {accepted}, queue-full drops "
+            f"{dq['dropped_full']}, offers sent while checking {state['stats']['offered']}, "
+            f"leases unchanged={leases_after == leases_before}, one 'dhcp-delay-scheduler' "
+            f"thread (threads total now {threading.active_count()})",
+        )
+
+        # While the queue stays full, a zero delay must still reply over UDP.
+        server.delay.clear()
+        zero_xid = 0xD1A1FF00
+        client.send_discover("A", zero_xid)
+        got_zero = wait_for(
+            lambda: any(o["xid"] == f"0x{zero_xid:08x}" for o in offers_on(client, "A")), 3
+        )
+        checks.add(
+            "C12 zero delay replies over UDP even while the queue is full",
+            got_zero and server.delay_queue.pending() == queue_max,
+            f"pending still {server.delay_queue.pending()}/{queue_max}, client received a "
+            f"zero-delay Offer={got_zero}",
+        )
+        server.delay_queue.drain()
+        server.delay.clear()
 
         summary = {
             "generated_at": time.time(),

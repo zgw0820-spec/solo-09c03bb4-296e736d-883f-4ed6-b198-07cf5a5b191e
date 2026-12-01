@@ -78,6 +78,32 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(client.post("/api/delay", json={"seconds": -1}).status_code, 400)
         self.assertEqual(client.post("/api/delay", json={"seconds": 61}).status_code, 400)
 
+    def test_server_delay_queue_state_and_drain(self):
+        client = self.server_app.test_client()
+        state = client.get("/api/state").get_json()
+        self.assertIn("delay_queue", state)
+        self.assertEqual(state["delay_queue"]["pending"], 0)
+        self.assertEqual(state["delay_queue"]["max"], self.server.config.delay_queue_max)
+        self.assertEqual(state["delay_queue"]["dropped_full"], 0)
+        # Queue one delayed Offer, then drain it from the API.
+        self.server.delay.arm(30.0)
+        self.client.send_discover("A", 0xD1A10001)
+        deadline = time.time() + 3
+        while time.time() < deadline and self.server.delay_queue.pending() == 0:
+            time.sleep(0.01)
+        self.assertEqual(self.server.delay_queue.pending(), 1)
+        body = client.post("/api/delay/drain", json={}).get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["dropped"], 1)
+        self.assertEqual(self.server.delay_queue.pending(), 0)
+
+    def test_client_proxy_exposes_delay_drain(self):
+        # The client app proxies to a fake server URL in setUp; a drain call
+        # must reach the route and return a well-formed error, not a 404.
+        client = self.client_app.test_client()
+        response = client.post("/api/server/delay/drain", json={})
+        self.assertEqual(response.status_code, 400)
+
     def test_client_discover_and_state(self):
         client = self.client_app.test_client()
         response = client.post("/api/client/discover", json={"port": "A", "xid": "0xCAFE0001"})

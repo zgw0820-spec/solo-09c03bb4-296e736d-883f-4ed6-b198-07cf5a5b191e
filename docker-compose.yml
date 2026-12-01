@@ -23,6 +23,8 @@ services:
       SERVER_RELAY_PORT: "67"
       # Only trust Option 82 that arrives via the lab relay's shared address.
       SERVER_TRUSTED_RELAYS: 172.30.0.3
+      # Delayed Offers share one scheduler thread; cap how many may wait.
+      SERVER_DELAY_QUEUE_MAX: "8"
       ADMIN_BIND: 0.0.0.0
       ADMIN_PORT: "8081"
     networks:
